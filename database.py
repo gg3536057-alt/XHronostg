@@ -1,11 +1,12 @@
 import io
+import json
 import os
 import sqlite3
 import time
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 from aiogram.types import Message
 import config
@@ -71,14 +72,20 @@ def init_db():
                 first_seen REAL,
                 last_seen REAL,
                 rep_score INTEGER DEFAULT 50,
+                msg_count INTEGER DEFAULT 0,
+                edit_count INTEGER DEFAULT 0,
                 del_count INTEGER DEFAULT 0
             )
         """)
         ku_cols = {row[1] for row in c.execute("PRAGMA table_info(known_users)").fetchall()}
-        if "rep_score" not in ku_cols:
-            c.execute("ALTER TABLE known_users ADD COLUMN rep_score INTEGER DEFAULT 50")
-        if "del_count" not in ku_cols:
-            c.execute("ALTER TABLE known_users ADD COLUMN del_count INTEGER DEFAULT 0")
+        for col, cdef in (
+            ("rep_score", "INTEGER DEFAULT 50"),
+            ("msg_count", "INTEGER DEFAULT 0"),
+            ("edit_count", "INTEGER DEFAULT 0"),
+            ("del_count", "INTEGER DEFAULT 0"),
+        ):
+            if col not in ku_cols:
+                c.execute(f"ALTER TABLE known_users ADD COLUMN {col} {cdef}")
 
         c.execute("""
             CREATE TABLE IF NOT EXISTS user_name_history (
@@ -87,6 +94,13 @@ def init_db():
                 username TEXT,
                 full_name TEXT,
                 changed_at REAL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS user_tags (
+                user_id INTEGER,
+                tag TEXT,
+                PRIMARY KEY (user_id, tag)
             )
         """)
         c.execute("""
@@ -103,7 +117,18 @@ def init_db():
         if "file_id" not in m_cols:
             c.execute("ALTER TABLE macros ADD COLUMN file_id TEXT")
 
-        c.execute("CREATE TABLE IF NOT EXISTS auto_triggers (id INTEGER PRIMARY KEY AUTOINCREMENT, keyword TEXT UNIQUE, reply_text TEXT)")
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS auto_triggers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                keyword TEXT UNIQUE,
+                reply_text TEXT,
+                macro_trigger TEXT DEFAULT ''
+            )
+        """)
+        at_cols = {row[1] for row in c.execute("PRAGMA table_info(auto_triggers)").fetchall()}
+        if "macro_trigger" not in at_cols:
+            c.execute("ALTER TABLE auto_triggers ADD COLUMN macro_trigger TEXT DEFAULT ''")
+
         c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS user_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, note_text TEXT, created_at REAL)")
         c.execute("CREATE TABLE IF NOT EXISTS reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, target_name TEXT, remind_text TEXT, remind_at REAL)")
@@ -127,6 +152,16 @@ def init_db():
                 created_at REAL
             )
         """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS deleted_feed (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id INTEGER,
+                sender_name TEXT,
+                chat_name TEXT,
+                preview_text TEXT,
+                deleted_at REAL
+            )
+        """)
 
         defaults = {
             "mode": "auto",
@@ -135,23 +170,31 @@ def init_db():
             "min_msg1_time": str(config.DEFAULT_MIN_MSG1_TIME),
             "msg2_display_time": str(config.DEFAULT_MSG2_DISPLAY_TIME),
             "cooldown_seconds": str(config.DEFAULT_COOLDOWN_SECONDS),
+            "retention_days": "60",
             "lockdown_mode": "0",
             "mod_anti_del": "1",
             "mod_edit_log": "1",
             "mod_first_contact": "1",
+            "mod_first_greeting": "0",
             "mod_flood": "1",
             "mod_auto_del_threat": "1",
             "mod_enc_zip": "1",
             "mod_quarantine": "0",
             "mod_triggers": "1",
             "mod_auto_backup": "1",
+            "mod_media_guard": "1",
+            "mod_block_new_voice": "0",
+            "mod_crypto_guard": "1",
             "night_enabled": "0",
             "night_start": "23",
             "night_end": "8",
             "night_applied": "0",
+            "weekend_enabled": "0",
+            "weekend_applied": "0",
             "preset": "std",
+            "first_greeting_text": "Здравствуйте! Ваш диалог принят системой XHronos команды Xi-18 (Zeta group).",
             "msg1_text": (
-                "Ваше сообщение принято ботом команды Xi-18, Zeta group - XHronos v3.1. "
+                "Ваше сообщение принято ботом команды Xi-18, Zeta group - XHronos v3.3. "
                 "Для безопасности мы осмотрим ваше сообщение на предмет вредоносного контента."
             ),
             "msg2_text": "Проверка проведена, спасибо за ожидание. Пользователь ответит в ближайшее время.",
@@ -180,12 +223,15 @@ def create_db_backup_bytes() -> bytes:
     return buf.getvalue()
 
 
-def prune_old_messages(days: int = 90) -> int:
+def prune_old_messages(days: int = 60) -> int:
+    if days <= 0:
+        return 0
     cutoff = time.time() - days * 86400
     with get_db() as conn:
         cur = conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,))
         deleted = cur.rowcount
         conn.execute("DELETE FROM message_edits WHERE edited_at < ?", (cutoff,))
+        conn.execute("DELETE FROM deleted_feed WHERE deleted_at < ?", (time.time() - 7 * 86400,))
     conn2 = sqlite3.connect(config.DB_PATH)
     conn2.execute("VACUUM")
     conn2.close()
@@ -194,6 +240,15 @@ def prune_old_messages(days: int = 90) -> int:
 
 def get_db_size_mb() -> float:
     return round(os.path.getsize(config.DB_PATH) / (1024 * 1024), 2) if os.path.exists(config.DB_PATH) else 0.0
+
+
+def get_runtime_counts() -> tuple[int, int, int, int]:
+    with get_db() as conn:
+        r_cnt = conn.execute("SELECT COUNT(*) FROM reminders").fetchone()[0]
+        s_cnt = conn.execute("SELECT COUNT(*) FROM scheduled_messages").fetchone()[0]
+        t_cnt = conn.execute("SELECT COUNT(*) FROM tasks WHERE is_done = 0").fetchone()[0]
+        k_cnt = conn.execute("SELECT COUNT(*) FROM known_users").fetchone()[0]
+        return r_cnt, s_cnt, t_cnt, k_cnt
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -367,6 +422,23 @@ def log_threat(user_id: int, username: str, threat_type: str, details: str):
         conn.execute("INSERT INTO threat_logs (user_id, username, threat_type, details, created_at) VALUES (?, ?, ?, ?, ?)", (user_id, username, threat_type, details, time.time()))
 
 
+def log_deleted_preview(sender_id: int, sender_name: str, chat_name: str, preview_text: str):
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO deleted_feed (sender_id, sender_name, chat_name, preview_text, deleted_at) VALUES (?, ?, ?, ?, ?)",
+            (sender_id, sender_name, chat_name, preview_text[:200], time.time()),
+        )
+
+
+def get_deleted_last_24h() -> list[tuple[str, str, str, float]]:
+    cutoff = time.time() - 86400
+    with get_db() as conn:
+        return conn.execute(
+            "SELECT sender_name, chat_name, preview_text, deleted_at FROM deleted_feed WHERE deleted_at >= ? ORDER BY id DESC",
+            (cutoff,),
+        ).fetchall()
+
+
 def adjust_reputation(user_id: int, delta: int):
     with get_db() as conn:
         row = conn.execute("SELECT COALESCE(rep_score, 50) FROM known_users WHERE user_id = ?", (user_id,)).fetchone()
@@ -375,15 +447,11 @@ def adjust_reputation(user_id: int, delta: int):
             conn.execute("UPDATE known_users SET rep_score = ? WHERE user_id = ?", (new_score, user_id))
 
 
-def increment_user_deletions(user_id: int, count: int):
+def increment_user_stat(user_id: int, col: str, amount: int = 1):
+    if col not in ("msg_count", "edit_count", "del_count"):
+        return
     with get_db() as conn:
-        conn.execute("UPDATE known_users SET del_count = COALESCE(del_count, 0) + ? WHERE user_id = ?", (count, user_id))
-
-
-def get_user_rep_and_dels(user_id: int) -> tuple[int, int]:
-    with get_db() as conn:
-        row = conn.execute("SELECT COALESCE(rep_score, 50), COALESCE(del_count, 0) FROM known_users WHERE user_id = ?", (user_id,)).fetchone()
-        return (row[0], row[1]) if row else (50, 0)
+        conn.execute(f"UPDATE known_users SET {col} = COALESCE({col}, 0) + ? WHERE user_id = ?", (amount, user_id))
 
 
 def get_top_deleters(limit: int = 5) -> list[tuple[int, str, str, int]]:
@@ -400,7 +468,7 @@ def check_and_update_user_meta(user_id: int, username: str, full_name: str) -> t
         row = conn.execute("SELECT username, full_name, last_seen FROM known_users WHERE user_id = ?", (user_id,)).fetchone()
         if row is None:
             conn.execute(
-                "INSERT INTO known_users (user_id, username, full_name, first_seen, last_seen, rep_score, del_count) VALUES (?, ?, ?, ?, ?, 50, 0)",
+                "INSERT INTO known_users (user_id, username, full_name, first_seen, last_seen, rep_score, msg_count, edit_count, del_count) VALUES (?, ?, ?, ?, ?, 50, 1, 0, 0)",
                 (user_id, username, full_name, now, now),
             )
             conn.execute("INSERT INTO user_name_history (user_id, username, full_name, changed_at) VALUES (?, ?, ?, ?)", (user_id, username, full_name, now))
@@ -414,16 +482,76 @@ def check_and_update_user_meta(user_id: int, username: str, full_name: str) -> t
         if old_fullname != full_name:
             changes.append(f"• Имя: <b>{old_fullname}</b> → <b>{full_name}</b>")
 
-        conn.execute("UPDATE known_users SET username = ?, full_name = ?, last_seen = ? WHERE user_id = ?", (username, full_name, now, user_id))
+        conn.execute(
+            "UPDATE known_users SET username = ?, full_name = ?, last_seen = ?, msg_count = COALESCE(msg_count, 0) + 1 WHERE user_id = ?",
+            (username, full_name, now, user_id),
+        )
         if changes:
             conn.execute("INSERT INTO user_name_history (user_id, username, full_name, changed_at) VALUES (?, ?, ?, ?)", (user_id, username, full_name, now))
             return False, "\n".join(changes), silence_sec
         return False, None, silence_sec
 
 
-def get_name_history(user_id: int) -> list[tuple[str, str, float]]:
+def get_user_dossier(user_id: int) -> dict[str, Any]:
     with get_db() as conn:
-        return conn.execute("SELECT username, full_name, changed_at FROM user_name_history WHERE user_id = ? ORDER BY id DESC LIMIT 10", (user_id,)).fetchall()
+        ku = conn.execute(
+            "SELECT username, full_name, first_seen, last_seen, COALESCE(rep_score,50), COALESCE(msg_count,0), COALESCE(edit_count,0), COALESCE(del_count,0) FROM known_users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        m_db_cnt = conn.execute("SELECT COUNT(*) FROM messages WHERE chat_id = ?", (user_id,)).fetchone()[0]
+        t_cnt = conn.execute("SELECT COUNT(*) FROM threat_logs WHERE user_id = ?", (user_id,)).fetchone()[0]
+        tags = [r[0] for r in conn.execute("SELECT tag FROM user_tags WHERE user_id = ? ORDER BY tag ASC", (user_id,)).fetchall()]
+        notes = conn.execute("SELECT note_text, created_at FROM user_notes WHERE user_id = ? ORDER BY id DESC LIMIT 10", (user_id,)).fetchall()
+        hist = conn.execute("SELECT username, full_name, changed_at FROM user_name_history WHERE user_id = ? ORDER BY id DESC LIMIT 8", (user_id,)).fetchall()
+        trusted = conn.execute("SELECT 1 FROM trusted_users WHERE user_id = ?", (user_id,)).fetchone() is not None
+        muted = conn.execute("SELECT 1 FROM muted_users WHERE user_id = ?", (user_id,)).fetchone() is not None
+
+    return {
+        "user_id": user_id,
+        "username": ku[0] if ku else "",
+        "full_name": ku[1] if ku else str(user_id),
+        "first_seen": ku[2] if ku else 0,
+        "last_seen": ku[3] if ku else 0,
+        "rep_score": ku[4] if ku else 50,
+        "msg_count": max(ku[5] if ku else 0, m_db_cnt),
+        "edit_count": ku[6] if ku else 0,
+        "del_count": ku[7] if ku else 0,
+        "threats": t_cnt,
+        "tags": tags,
+        "notes": notes,
+        "name_history": hist,
+        "trusted": trusted,
+        "muted": muted,
+    }
+
+
+def list_contacts(tag_filter: Optional[str] = None) -> list[tuple[int, str, str, int, float]]:
+    with get_db() as conn:
+        if tag_filter:
+            return conn.execute(
+                """SELECT k.user_id, k.username, k.full_name, COALESCE(k.rep_score,50), k.last_seen
+                   FROM known_users k JOIN user_tags t ON k.user_id = t.user_id
+                   WHERE t.tag = ? ORDER BY k.last_seen DESC""",
+                (tag_filter.lower(),),
+            ).fetchall()
+        return conn.execute(
+            "SELECT user_id, username, full_name, COALESCE(rep_score,50), last_seen FROM known_users ORDER BY last_seen DESC"
+        ).fetchall()
+
+
+def add_user_tag(user_id: int, tag: str):
+    with get_db() as conn:
+        conn.execute("INSERT OR IGNORE INTO user_tags (user_id, tag) VALUES (?, ?)", (user_id, tag.lower().strip().lstrip("#")))
+
+
+def remove_user_tag(user_id: int, tag: str):
+    with get_db() as conn:
+        conn.execute("DELETE FROM user_tags WHERE user_id = ? AND tag = ?", (user_id, tag.lower().strip().lstrip("#")))
+
+
+def list_all_tags() -> list[tuple[str, int]]:
+    with get_db() as conn:
+        return conn.execute("SELECT tag, COUNT(*) FROM user_tags GROUP BY tag ORDER BY COUNT(*) DESC").fetchall()
 
 
 def add_note(user_id: int, text: str):
@@ -434,6 +562,11 @@ def add_note(user_id: int, text: str):
 def get_notes(user_id: int) -> list[tuple[str, float]]:
     with get_db() as conn:
         return conn.execute("SELECT note_text, created_at FROM user_notes WHERE user_id = ? ORDER BY id DESC LIMIT 10", (user_id,)).fetchall()
+
+
+def clear_notes(user_id: int):
+    with get_db() as conn:
+        conn.execute("DELETE FROM user_notes WHERE user_id = ?", (user_id,))
 
 
 def add_reminder(chat_id: int, target_name: str, text: str, remind_at: float):
@@ -540,9 +673,12 @@ def list_macros_with_id() -> list[tuple[int, str, str, str]]:
         return conn.execute("SELECT rowid, trigger, content, COALESCE(media_type, 'text') FROM macros ORDER BY trigger ASC").fetchall()
 
 
-def add_auto_trigger(keyword: str, reply_text: str):
+def add_auto_trigger(keyword: str, reply_text: str, macro_trigger: str = ""):
     with get_db() as conn:
-        conn.execute("INSERT OR REPLACE INTO auto_triggers (keyword, reply_text) VALUES (?, ?)", (keyword.lower().strip(), reply_text))
+        conn.execute(
+            "INSERT OR REPLACE INTO auto_triggers (keyword, reply_text, macro_trigger) VALUES (?, ?, ?)",
+            (keyword.lower().strip(), reply_text, macro_trigger.lower().strip().lstrip(".")),
+        )
 
 
 def delete_auto_trigger(row_id: int):
@@ -550,9 +686,9 @@ def delete_auto_trigger(row_id: int):
         conn.execute("DELETE FROM auto_triggers WHERE id = ?", (row_id,))
 
 
-def list_auto_triggers() -> list[tuple[int, str, str]]:
+def list_auto_triggers() -> list[tuple[int, str, str, str]]:
     with get_db() as conn:
-        return conn.execute("SELECT id, keyword, reply_text FROM auto_triggers ORDER BY id DESC").fetchall()
+        return conn.execute("SELECT id, keyword, reply_text, COALESCE(macro_trigger, '') FROM auto_triggers ORDER BY id DESC").fetchall()
 
 
 def save_quarantine_item(conn_id: str, chat_id: int, user_id: int, username: str, msg: Message) -> int:
@@ -579,3 +715,45 @@ def pop_quarantine_item(qid: int) -> Optional[tuple[str, int, int, str, str, Opt
         if row:
             conn.execute("DELETE FROM quarantine_items WHERE id = ?", (qid,))
         return row
+
+
+def export_rules_json() -> bytes:
+    with get_db() as conn:
+        data = {
+            "version": config.VERSION,
+            "stop_words": [r[0] for r in conn.execute("SELECT word FROM stop_words").fetchall()],
+            "blacklist_domains": [r[0] for r in conn.execute("SELECT domain FROM blacklist_domains").fetchall()],
+            "auto_triggers": [
+                {"keyword": r[0], "reply_text": r[1], "macro_trigger": r[2]}
+                for r in conn.execute("SELECT keyword, reply_text, COALESCE(macro_trigger,'') FROM auto_triggers").fetchall()
+            ],
+            "macros": [
+                {"trigger": r[0], "content": r[1]}
+                for r in conn.execute("SELECT trigger, content FROM macros WHERE COALESCE(media_type,'text') = 'text'").fetchall()
+            ],
+            "settings": {
+                k: v for k, v in conn.execute("SELECT key, value FROM settings").fetchall()
+                if k not in ("last_owner_activity", "night_applied", "weekend_applied")
+            },
+        }
+    return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def import_rules_json(raw_bytes: bytes) -> str:
+    data = json.loads(raw_bytes.decode("utf-8"))
+    cnt = 0
+    for w in data.get("stop_words", []):
+        add_stop_word(w)
+        cnt += 1
+    for d in data.get("blacklist_domains", []):
+        add_blacklist_domain(d)
+        cnt += 1
+    for tr in data.get("auto_triggers", []):
+        add_auto_trigger(tr["keyword"], tr.get("reply_text", ""), tr.get("macro_trigger", ""))
+        cnt += 1
+    for mc in data.get("macros", []):
+        set_macro(mc["trigger"], mc["content"], "text", None)
+        cnt += 1
+    for k, v in data.get("settings", {}).items():
+        set_setting(k, str(v))
+    return f"Импортировано правил/настроек: {cnt} + параметры"

@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import html
+import io
 import logging
 import re
 import time
@@ -21,7 +23,7 @@ from aiogram.types import (
 import config
 import database as db
 import security
-from panel import PRESET_TEXTS, is_xhronos_active, panel_router
+from panel import PRESET_TEXTS, generate_html_history, is_xhronos_active, panel_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -36,7 +38,7 @@ async def debug_rejected_dm(msg: Message):
     uid = msg.from_user.id if msg.from_user else 0
     logging.warning(
         f"[DEBUG] Сообщение в ЛС от ID={uid} проигнорировано фильтром! "
-        f"Сейчас в конфиге OWNER_ID={config.OWNER_ID}. Текст: {msg.text}"
+        f"OWNER_ID={config.OWNER_ID}. Текст: {msg.text}"
     )
 
 
@@ -48,6 +50,7 @@ trigger_cooldowns: dict[int, float] = {}
 lockdown_cooldowns: dict[int, float] = {}
 active_checks: set[int] = set()
 flood_tracker: dict[int, list[float]] = defaultdict(list)
+media_flood_tracker: dict[int, list[float]] = defaultdict(list)
 
 TOPIC_CATEGORIES = {
     "threats": "🚨 Угрозы и Карантин",
@@ -103,6 +106,20 @@ async def safe_delete_business_msg(conn_id: str, msg_ids: list[int]):
             logging.warning(f"Не удалось удалить сообщения: {e}")
 
 
+async def send_macro_to_chat(conn_id: str, chat_id: int, macro_data: tuple[str, str, str | None]):
+    content, mtype, fid = macro_data
+    if mtype == "text" or not fid:
+        await bot.send_message(chat_id=chat_id, text=content, business_connection_id=conn_id)
+    elif mtype == "photo":
+        await bot.send_photo(chat_id=chat_id, photo=fid, caption=content or None, business_connection_id=conn_id)
+    elif mtype == "document":
+        await bot.send_document(chat_id=chat_id, document=fid, caption=content or None, business_connection_id=conn_id)
+    elif mtype == "video":
+        await bot.send_video(chat_id=chat_id, video=fid, caption=content or None, business_connection_id=conn_id)
+    elif mtype == "voice":
+        await bot.send_voice(chat_id=chat_id, voice=fid, caption=content or None, business_connection_id=conn_id)
+
+
 # ================= ФОНОВЫЕ ВОРКЕРЫ =================
 async def reminder_worker():
     while True:
@@ -121,25 +138,41 @@ async def scheduled_worker():
                 try:
                     await bot.send_message(chat_id=chat_id, text=text_content, business_connection_id=conn_id)
                 except Exception as e:
-                    logging.warning(f"Не удалось отправить отложенное сообщение в {chat_id}: {e}")
+                    logging.warning(f"Ошибка отложенной отправки в {chat_id}: {e}")
         except Exception as e:
             logging.error(f"scheduled_worker: {e}")
         await asyncio.sleep(5)
 
 
 async def schedule_worker():
+    """Автоматическое переключение пресетов (Выходные + Ночной график)."""
     while True:
         try:
-            if db.get_bool_setting("night_enabled", False):
-                hour = datetime.now().hour
+            now_dt = datetime.now()
+            is_weekend = now_dt.weekday() >= 5
+
+            if db.get_bool_setting("weekend_enabled", False):
+                w_applied = db.get_bool_setting("weekend_applied", False)
+                if is_weekend and not w_applied:
+                    db.set_setting("preset", "weekend")
+                    db.set_setting("msg2_text", PRESET_TEXTS["weekend"][1])
+                    db.set_setting("weekend_applied", "1")
+                    continue
+                if not is_weekend and w_applied:
+                    db.set_setting("preset", "std")
+                    db.set_setting("msg2_text", PRESET_TEXTS["std"][1])
+                    db.set_setting("weekend_applied", "0")
+
+            if db.get_bool_setting("night_enabled", False) and not (db.get_bool_setting("weekend_enabled", False) and is_weekend):
+                hour = now_dt.hour
                 s_h, e_h = int(db.get_setting("night_start", "23")), int(db.get_setting("night_end", "8"))
                 in_night = (hour >= s_h or hour < e_h) if s_h > e_h else (s_h <= hour < e_h)
-                applied = db.get_bool_setting("night_applied", False)
-                if in_night and not applied:
+                n_applied = db.get_bool_setting("night_applied", False)
+                if in_night and not n_applied:
                     db.set_setting("preset", "sleep")
                     db.set_setting("msg2_text", PRESET_TEXTS["sleep"][1])
                     db.set_setting("night_applied", "1")
-                elif not in_night and applied:
+                elif not in_night and n_applied:
                     db.set_setting("preset", "std")
                     db.set_setting("msg2_text", PRESET_TEXTS["std"][1])
                     db.set_setting("night_applied", "0")
@@ -148,17 +181,27 @@ async def schedule_worker():
         await asyncio.sleep(60)
 
 
-async def auto_backup_worker():
+async def auto_maintenance_worker():
+    """Ежедневная авто-ротация старых сообщений и бэкап БД."""
     while True:
         await asyncio.sleep(24 * 3600)
+        try:
+            ret_days = int(db.get_setting("retention_days", "60"))
+            if ret_days > 0:
+                removed = db.prune_old_messages(ret_days)
+                if removed:
+                    logging.info(f"Авто-ротация: удалено {removed} записей старше {ret_days} дн.")
+        except Exception as e:
+            logging.warning(f"Ошибка авто-ротации: {e}")
+
         if db.get_bool_setting("mod_auto_backup", True):
             try:
                 raw_zip = db.create_db_backup_bytes()
                 fname = f"xhronos_auto_{datetime.now().strftime('%Y%m%d')}.zip"
                 chat_id, tid = resolve_log_destination("system")
-                await bot.send_document(chat_id, BufferedInputFile(raw_zip, filename=fname), caption="💾 Авто-бэкап БД XHronos.", message_thread_id=tid)
+                await bot.send_document(chat_id, BufferedInputFile(raw_zip, filename=fname), caption="💾 Ежедневный авто-бэкап БД XHronos.", message_thread_id=tid)
             except Exception as e:
-                logging.warning(f"auto_backup_worker: {e}")
+                logging.warning(f"Ошибка авто-бэкапа: {e}")
 
 
 # ================= ТОПИКИ В СУПЕРГРУППЕ =================
@@ -188,25 +231,6 @@ async def cmd_bind_topic(msg: Message):
     await msg.reply(f"✅ Категория <b>{TOPIC_CATEGORIES[parts[1]]}</b> привязана к этому топику.", parse_mode="HTML")
 
 
-def generate_html_history(chat_name: str, rows: list[tuple[str, str, str, float, int]]) -> bytes:
-    items = []
-    for s_name, s_text, m_type, ts, s_id in reversed(rows):
-        dt = datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M:%S")
-        cls = "owner" if s_id == config.OWNER_ID else "peer"
-        items.append(
-            f'<div class="msg {cls}"><div class="meta">{html.escape(s_name or "Unknown")} • {dt} ({m_type})</div>'
-            f'<div class="body">{html.escape(s_text or f"[{m_type}]").replace(chr(10), "<br>")}</div></div>'
-        )
-    doc = (
-        f'<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><title>XHronos {html.escape(chat_name)}</title>'
-        f'<style>body{{background:#0d1117;color:#e6edf3;font-family:Segoe UI,Arial,sans-serif;max-width:820px;margin:24px auto;padding:0 16px}}'
-        f'h2{{border-bottom:1px solid #30363d;padding-bottom:10px;color:#58a6ff}}.msg{{margin:10px 0;padding:10px 14px;border-radius:10px;background:#161b22;border:1px solid #30363d}}'
-        f'.owner{{border-left:4px solid #2ea043}}.peer{{border-left:4px solid #58a6ff}}.meta{{font-size:12px;color:#8b949e;margin-bottom:4px}}.body{{font-size:14px;line-height:1.45}}</style>'
-        f'</head><body><h2>🛡 XHronos {config.VERSION} — {html.escape(chat_name)}</h2>{"".join(items)}</body></html>'
-    )
-    return doc.encode("utf-8")
-
-
 # ================= BUSINESS API =================
 @dp.business_connection()
 async def on_business_connection(connection: BusinessConnection):
@@ -230,11 +254,24 @@ async def check_and_send_trigger(msg: Message):
     text_lower = (msg.text or "").lower()
     if not text_lower or (time.time() - trigger_cooldowns.get(msg.from_user.id, 0)) < 60:
         return
-    for _, kw, reply_text in db.list_auto_triggers():
+    for _, kw, reply_text, macro_trig in db.list_auto_triggers():
         if kw in text_lower:
             trigger_cooldowns[msg.from_user.id] = time.time()
-            await bot.send_message(chat_id=msg.chat.id, text=reply_text, business_connection_id=msg.business_connection_id)
+            if macro_trig:
+                mdata = db.get_macro(macro_trig)
+                if mdata:
+                    await send_macro_to_chat(msg.business_connection_id, msg.chat.id, mdata)
+                    break
+            if reply_text:
+                await bot.send_message(chat_id=msg.chat.id, text=reply_text, business_connection_id=msg.business_connection_id)
             break
+
+
+async def maybe_send_first_greeting(msg: Message, is_new: bool):
+    if is_new and db.get_bool_setting("mod_first_greeting", False):
+        greet = db.get_setting("first_greeting_text")
+        if greet:
+            await bot.send_message(chat_id=msg.chat.id, text=greet, business_connection_id=msg.business_connection_id)
 
 
 async def handle_quarantine(msg: Message, msg1_id: int | None, msg2_time: float) -> bool:
@@ -264,7 +301,7 @@ async def handle_quarantine(msg: Message, msg1_id: int | None, msg2_time: float)
     return True
 
 
-async def run_xhronos_sequence(msg: Message):
+async def run_xhronos_sequence(msg: Message, is_new: bool = False):
     user_id, conn_id, chat_id = msg.from_user.id, msg.business_connection_id, msg.chat.id
     username = f"@{msg.from_user.username}" if msg.from_user.username else msg.from_user.full_name
 
@@ -341,6 +378,7 @@ async def run_xhronos_sequence(msg: Message):
         msg2 = await bot.send_message(chat_id=chat_id, text=db.get_setting("msg2_text"), business_connection_id=conn_id)
         await asyncio.sleep(msg2_time)
         await safe_delete_business_msg(conn_id, [msg2.message_id])
+        await maybe_send_first_greeting(msg, is_new)
         await check_and_send_trigger(msg)
     finally:
         active_checks.discard(user_id)
@@ -382,7 +420,22 @@ async def handle_owner_dot_command(msg: Message):
             threats = await security.inspect_message_security(bot, msg.reply_to_message)
             res = "\n".join(f"• {html.escape(t)}" for t in threats) if threats else "Угроз не найдено ✅"
             await send_log(f"🔎 <b>Проверка .check ({html.escape(target_name)}):</b>\n{res}", category="threats")
-    elif cmd == ".scan" and len(parts) > 1:
+    elif cmd == ".hash":
+        r = msg.reply_to_message
+        if r and r.document and (r.document.file_size or 0) <= 20 * 1024 * 1024:
+            buf = io.BytesIO()
+            await bot.download(r.document, destination=buf)
+            raw = buf.getvalue()
+            await send_log(
+                f"🔑 <b>Хэши файла {html.escape(r.document.file_name or 'file')}:</b>\n"
+                f"• MD5: <code>{hashlib.md5(raw).hexdigest()}</code>\n"
+                f"• SHA256: <code>{hashlib.sha256(raw).hexdigest()}</code>",
+                category="threats",
+            )
+        elif r and (r.text or r.caption):
+            raw = (r.text or r.caption).encode("utf-8")
+            await send_log(f"🔑 <b>SHA256 текста:</b> <code>{hashlib.sha256(raw).hexdigest()}</code>", category="threats")
+    elif cmd in (".scan", ".whois") and len(parts) > 1:
         report = await security.full_osint_scan(parts[1])
         await send_log(report, category="threats")
     elif cmd == ".note":
@@ -390,6 +443,17 @@ async def handle_owner_dot_command(msg: Message):
         if nt:
             db.add_note(target_id, nt)
             await send_log(f"📌 Заметка для <b>{html.escape(target_name)}</b> сохранена.", category="contacts")
+    elif cmd == ".clear_notes":
+        db.clear_notes(target_id)
+        await send_log(f"🧹 Заметки для <b>{html.escape(target_name)}</b> очищены.", category="contacts")
+    elif cmd == ".tag" and len(parts) > 1:
+        tag = parts[1].lstrip("#")[:16].lower()
+        db.add_user_tag(target_id, tag)
+        await send_log(f"🏷 Тег <code>#{html.escape(tag)}</code> добавлен к <b>{html.escape(target_name)}</b>.", category="contacts")
+    elif cmd == ".untag" and len(parts) > 1:
+        tag = parts[1].lstrip("#")[:16].lower()
+        db.remove_user_tag(target_id, tag)
+        await send_log(f"🏷 Тег <code>#{html.escape(tag)}</code> снят с <b>{html.escape(target_name)}</b>.", category="contacts")
     elif cmd == ".task":
         tt = (msg.text or "").strip()[5:].strip()
         if tt:
@@ -435,36 +499,25 @@ async def handle_owner_dot_command(msg: Message):
             cd, tid = resolve_log_destination("system")
             await bot.send_document(cd, doc, caption=f"📁 HTML-архив {len(rows)} сообщений ({html.escape(target_name)})", message_thread_id=tid, parse_mode="HTML")
     elif cmd == ".info":
-        with db.get_db() as conn:
-            m_cnt = conn.execute("SELECT COUNT(*) FROM messages WHERE chat_id = ?", (target_id,)).fetchone()[0]
-            t_cnt = conn.execute("SELECT COUNT(*) FROM threat_logs WHERE user_id = ?", (target_id,)).fetchone()[0]
-        rep, dels = db.get_user_rep_and_dels(target_id)
-        notes = db.get_notes(target_id)
-        notes_str = "\n".join(f"  — {html.escape(nt)}" for nt, _ in notes[:5]) if notes else "  <i>нет</i>"
-        hist = db.get_name_history(target_id)
-        hist_str = "\n".join(f"  — @{html.escape(u or 'нет')} ({html.escape(fn)})" for u, fn, _ in hist[:5]) if hist else "  <i>нет</i>"
+        d = db.get_user_dossier(target_id)
+        mc = max(d["msg_count"], 1)
+        edit_pct = round((d["edit_count"] / mc) * 100, 1)
+        del_pct = round((d["del_count"] / mc) * 100, 1)
+        tags_s = " ".join(f"<code>#{html.escape(t)}</code>" for t in d["tags"]) or "<i>нет</i>"
+        notes_s = "\n".join(f"  — {html.escape(nt)}" for nt, _ in d["notes"][:5]) or "  <i>нет</i>"
+        hist_s = "\n".join(f"  — @{html.escape(u or 'нет')} ({html.escape(fn)})" for u, fn, _ in d["name_history"][:5]) or "  <i>нет</i>"
         await send_log(
             f"👤 <b>Досье на {html.escape(target_name)}</b> (<code>{target_id}</code>)\n"
-            f"• Репутация: <b>{rep}/100</b> | Удалений: <b>{dels}</b> | Угроз: <b>{t_cnt}</b>\n"
-            f"• Возраст: {estimate_account_age(target_id)} | Сообщений: {m_cnt}\n"
-            f"• Доверенный: {'Да' if db.is_trusted(target_id) else 'Нет'} | Мут: {'Да' if db.is_muted(target_id) else 'Нет'}\n\n"
-            f"📌 <b>Заметки:</b>\n{notes_str}\n\n🎭 <b>История ников:</b>\n{hist_str}",
+            f"• Репутация: <b>{d['rep_score']}/100</b> | Возраст: {estimate_account_age(target_id)}\n"
+            f"• Сообщений: <b>{d['msg_count']}</b> | Правок: <b>{d['edit_count']}</b> ({edit_pct}%) | Удалений: <b>{d['del_count']}</b> ({del_pct}%) | Угроз: <b>{d['threats']}</b>\n"
+            f"• Доверенный: {'Да' if d['trusted'] else 'Нет'} | Мут: {'Да' if d['muted'] else 'Нет'} | Теги: {tags_s}\n\n"
+            f"📌 <b>Заметки:</b>\n{notes_s}\n\n🎭 <b>История ников:</b>\n{hist_s}",
             category="contacts",
         )
     else:
         macro_data = db.get_macro(cmd[1:])
         if macro_data:
-            content, mtype, fid = macro_data
-            if mtype == "text" or not fid:
-                await bot.send_message(chat_id=target_id, text=content, business_connection_id=conn_id)
-            elif mtype == "photo":
-                await bot.send_photo(chat_id=target_id, photo=fid, caption=content or None, business_connection_id=conn_id)
-            elif mtype == "document":
-                await bot.send_document(chat_id=target_id, document=fid, caption=content or None, business_connection_id=conn_id)
-            elif mtype == "video":
-                await bot.send_video(chat_id=target_id, video=fid, caption=content or None, business_connection_id=conn_id)
-            elif mtype == "voice":
-                await bot.send_voice(chat_id=target_id, voice=fid, caption=content or None, business_connection_id=conn_id)
+            await send_macro_to_chat(conn_id, target_id, macro_data)
 
 
 @dp.business_message()
@@ -518,6 +571,25 @@ async def on_business_message(msg: Message):
             await safe_delete_business_msg(conn_id, [warn.message_id])
         return
 
+    # Защита от медиа-спама (стикеры/GIF) и ГС от незнакомцев
+    if not db.is_trusted(user_id):
+        if db.get_bool_setting("mod_block_new_voice", False) and (msg.voice or msg.video_note):
+            d = db.get_user_dossier(user_id)
+            if d["msg_count"] <= 3:
+                await safe_delete_business_msg(conn_id, [msg.message_id])
+                warn = await bot.send_message(chat_id=msg.chat.id, text="🎙 Голосовые/кружки от новых контактов отключены — напишите текстом.", business_connection_id=conn_id)
+                await asyncio.sleep(4)
+                await safe_delete_business_msg(conn_id, [warn.message_id])
+                return
+
+        if db.get_bool_setting("mod_media_guard", True) and (msg.sticker or msg.animation):
+            now = time.time()
+            media_flood_tracker[user_id] = [t for t in media_flood_tracker[user_id] if now - t < 5.0]
+            media_flood_tracker[user_id].append(now)
+            if len(media_flood_tracker[user_id]) > 2:
+                await safe_delete_business_msg(conn_id, [msg.message_id])
+                return
+
     if db.get_bool_setting("mod_flood", True):
         now = time.time()
         flood_tracker[user_id] = [t for t in flood_tracker[user_id] if now - t < 5.0]
@@ -530,7 +602,7 @@ async def on_business_message(msg: Message):
             return
 
     if is_xhronos_active() and not db.is_trusted(user_id):
-        asyncio.create_task(run_xhronos_sequence(msg))
+        asyncio.create_task(run_xhronos_sequence(msg, is_new))
     else:
         async def silent_bg_scan():
             db.inc_stat("checked")
@@ -541,6 +613,7 @@ async def on_business_message(msg: Message):
                 await send_log(f"⚠️ <b>Тихое предупреждение ({html.escape(uname or full_name)}):</b>\n" + "\n".join(f"• {html.escape(t)}" for t in threats), category="threats")
             else:
                 db.adjust_reputation(user_id, 1)
+                await maybe_send_first_greeting(msg, is_new)
                 await check_and_send_trigger(msg)
         asyncio.create_task(silent_bg_scan())
 
@@ -560,6 +633,7 @@ async def on_edited_business_message(msg: Message):
     old_text = row[0] if row else "[не найдено]"
     new_text = msg.text or msg.caption or "[медиа]"
     if old_text != new_text:
+        db.increment_user_stat(msg.from_user.id, "edit_count", 1)
         db.adjust_reputation(msg.from_user.id, -3)
         versions = db.record_edit_chain(msg.chat.id, msg.message_id, old_text, new_text)
         uname = f"@{msg.from_user.username}" if msg.from_user.username else msg.from_user.full_name
@@ -590,13 +664,14 @@ async def on_deleted_business_messages(event: BusinessMessagesDeleted):
 
     db.inc_stat("deleted", len(rows))
     sender_id = rows[0][0]
-    db.increment_user_deletions(sender_id, len(rows))
+    db.increment_user_stat(sender_id, "del_count", len(rows))
     db.adjust_reputation(sender_id, -5 * min(len(rows), 4))
 
     if len(rows) >= 5:
         await send_log(f"🚨 <b>Массовая чистка ({html.escape(chat_name)}):</b> удалено {len(rows)} сообщений!", category="deleted")
 
-    for _, sender_name, text, msg_type, file_id in rows:
+    for s_id, sender_name, text, msg_type, file_id in rows:
+        db.log_deleted_preview(s_id, sender_name, chat_name, text or f"[{msg_type}]")
         header = f"🗑 <b>Удалено от {html.escape(sender_name)}</b> ({html.escape(chat_name)}):\n"
         try:
             if msg_type == "text" or not file_id:
@@ -626,7 +701,7 @@ async def main():
     asyncio.create_task(reminder_worker())
     asyncio.create_task(scheduled_worker())
     asyncio.create_task(schedule_worker())
-    asyncio.create_task(auto_backup_worker())
+    asyncio.create_task(auto_maintenance_worker())
     await dp.start_polling(bot)
 
 

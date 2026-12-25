@@ -1,4 +1,5 @@
 import os
+import time
 from dotenv import load_dotenv
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -26,7 +27,8 @@ def _read_secret_file(filename: str) -> str:
     return ""
 
 
-VERSION = "v3.1"
+VERSION = "v3.3"
+START_TIME = time.time()
 
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or _read_secret_file("token.txt")).strip()
 OWNER_ID = int((os.getenv("OWNER_ID") or _read_secret_file("owner_id.txt") or "5368505445").strip())

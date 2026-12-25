@@ -24,11 +24,17 @@ openphish_urls: set[str] = set()
 openphish_domains: set[str] = set()
 abusech_domains: set[str] = set()
 rdap_cache: dict[str, tuple[float, Optional[int], str]] = {}
+geo_cache: dict[str, tuple[float, str]] = {}
+
+BIDI_CONTROL_CHARS = {
+    "\u202e", "\u202d", "\u202a", "\u202b", "\u202c",
+    "\u2066", "\u2067", "\u2068", "\u2069", "\u200e", "\u200f",
+}
 
 DANGEROUS_EXTENSIONS = {
     ".exe", ".bat", ".cmd", ".scr", ".vbs", ".vbe", ".js", ".jse",
     ".ps1", ".apk", ".msi", ".iso", ".img", ".lnk", ".hta", ".com",
-    ".pif", ".reg", ".dll", ".jar", ".wsf", ".cpl",
+    ".pif", ".reg", ".dll", ".jar", ".wsf", ".cpl", ".docm", ".xlsm", ".pptm",
 }
 
 SHORTENER_DOMAINS = {
@@ -37,10 +43,17 @@ SHORTENER_DOMAINS = {
 }
 
 SAFE_MEDIA_OR_DOC_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".pdf", ".txt", ".mp3", ".mp4", ".ogg"}
+OFFICE_EXTS = (".docx", ".xlsx", ".pptx", ".docm", ".xlsm", ".pptm", ".odt")
+SAFE_XML_DOMAINS = {"schemas.openxmlformats.org", "schemas.microsoft.com", "www.w3.org", "purl.org"}
 
 TG_SCAM_KEYWORDS = (
     "airdrop", "wallet connect", "seed phrase", "claim prize", "free telegram premium",
     "telegram gift", "verify your account", "support_tg", "tg_support",
+)
+
+CRYPTO_DRAINER_MARKERS = (
+    "seed phrase", "recovery phrase", "сид фраз", "фраза восстановления",
+    "private key", "приватный ключ", "connect wallet", "approve usdt", "wallet drainer",
 )
 
 PROTECTED_BRANDS = {
@@ -48,11 +61,14 @@ PROTECTED_BRANDS = {
     "fragment": {"fragment.com"},
     "binance": {"binance.com", "binance.me"},
     "bybit": {"bybit.com"},
+    "okx": {"okx.com"},
+    "coinbase": {"coinbase.com"},
     "tonkeeper": {"tonkeeper.com"},
     "metamask": {"metamask.io"},
     "steamcommunity": {"steamcommunity.com"},
     "steampowered": {"steampowered.com"},
     "sberbank": {"sberbank.ru"},
+    "tbank": {"tbank.ru"},
     "gosuslugi": {"gosuslugi.ru"},
     "paypal": {"paypal.com"},
 }
@@ -170,7 +186,6 @@ def check_domain_heuristics(domain: str) -> Optional[str]:
     for brand, official_set in PROTECTED_BRANDS.items():
         if apex in official_set:
             continue
-        # Ловим опечатки 1-2 символа (te1egram, fragmnet) или вклейки (-gift, -login)
         if brand in clean and apex not in official_set:
             return f"Возможный фишинг под бренд {brand} ({clean})"
         if len(main_label) >= 5 and levenshtein(main_label, brand) in (1, 2):
@@ -202,6 +217,33 @@ async def get_rdap_age_days(session: aiohttp.ClientSession, domain: str) -> tupl
     return None, "неизвестно"
 
 
+async def get_geoip_info(session: aiohttp.ClientSession, ip: str) -> str:
+    if ip in ("не определен", "127.0.0.1"):
+        return "неизвестно"
+    now = time.time()
+    cached = geo_cache.get(ip)
+    if cached and (now - cached[0]) < 86400:
+        return cached[1]
+    try:
+        url = f"http://ip-api.com/json/{ip}?fields=status,country,city,isp,hosting,proxy"
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=2.0)) as resp:
+            if resp.status == 200:
+                d = await resp.json()
+                if d.get("status") == "success":
+                    flags = []
+                    if d.get("hosting"):
+                        flags.append("VPS/Hosting")
+                    if d.get("proxy"):
+                        flags.append("VPN/Proxy")
+                    flag_s = f" ⚠️ [{', '.join(flags)}]" if flags else ""
+                    info = f"{d.get('country', '?')}, {d.get('city', '?')} | {d.get('isp', '?')}{flag_s}"
+                    geo_cache[ip] = (now, info)
+                    return info
+    except Exception:
+        pass
+    return "неизвестно"
+
+
 async def resolve_redirect_chain(session: aiohttp.ClientSession, url: str) -> list[str]:
     chain = [url]
     cur = url
@@ -223,10 +265,17 @@ async def resolve_redirect_chain(session: aiohttp.ClientSession, url: str) -> li
 
 
 async def check_url_threat(session: aiohttp.ClientSession, url: str, custom_domains: set[str]) -> Optional[str]:
+    if any(ch in url for ch in BIDI_CONTROL_CHARS):
+        return "Обнаружены скрытые Bidi/RTLO символы в ссылке!"
+
+    raw_parsed = urlparse(url)
+    if raw_parsed.username is not None or "@" in raw_parsed.netloc:
+        return f"Маскировка URL через символ @ ({raw_parsed.netloc})"
+
     chain = await resolve_redirect_chain(session, url)
     final_url = chain[-1]
     parsed = urlparse(final_url)
-    domain = parsed.netloc.lower().split(":")[0]
+    domain = (parsed.hostname or parsed.netloc.split(":")[0]).lower()
 
     for bad_dom in custom_domains:
         if domain == bad_dom or domain.endswith("." + bad_dom):
@@ -246,10 +295,9 @@ async def check_url_threat(session: aiohttp.ClientSession, url: str, custom_doma
         if parsed.path.lower().endswith(ext):
             return f"Прямая ссылка на опасный файл ({ext})"
 
-    # Проверка свежести домена через RDAP (< 14 дней)
     age_days, reg_date = await get_rdap_age_days(session, domain)
     if age_days is not None and age_days < 14:
-        return f"Свежий домен (зарегистрирован {age_days} дн. назад, {reg_date}) — высокий риск фишинга ({domain})"
+        return f"Свежий домен ({age_days} дн., {reg_date}) — высокий риск фишинга ({domain})"
 
     if ABUSECH_AUTH_KEY:
         try:
@@ -299,14 +347,44 @@ def inspect_magic_bytes(filename: str, raw_bytes: bytes) -> Optional[str]:
     return None
 
 
+def inspect_office_bytes(filename: str, raw_bytes: bytes) -> tuple[Optional[str], list[str]]:
+    """Сканирует .docx/.xlsx/.pptx на VBA-макросы, OLE/ActiveX и внешние .rels-ссылки."""
+    if not filename.endswith(OFFICE_EXTS):
+        return None, []
+    extracted_urls = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            for info in zf.infolist():
+                low = info.filename.lower()
+                if "vbaproject.bin" in low:
+                    return f"Опасный Office-документ ({filename}: обнаружен VBA-макрос!)", []
+                if "oleobject" in low or "activex" in low:
+                    return f"Опасный Office-документ ({filename}: встроенный OLE/ActiveX-объект!)", []
+                if "externallinks" in low:
+                    return f"Подозрительный Office-документ ({filename}: внешняя инъекция данных!)", []
+                if low.endswith(".rels"):
+                    xml_data = zf.read(info.filename).decode("utf-8", errors="ignore")
+                    for target in re.findall(r'Target=["\'](https?://[^"\']+)["\']', xml_data, re.IGNORECASE):
+                        dom = urlparse(target).netloc.lower().split(":")[0]
+                        if dom not in SAFE_XML_DOMAINS:
+                            extracted_urls.append(target)
+    except zipfile.BadZipFile:
+        pass
+    except Exception as e:
+        logging.warning(f"Ошибка сканера Office: {e}")
+    return None, extracted_urls
+
+
 def inspect_archives_in_memory(filename: str, raw_bytes: bytes) -> Optional[str]:
-    if filename.endswith((".docx", ".xlsx", ".pptx", ".odt")):
+    if filename.endswith(OFFICE_EXTS):
         return None
     if filename.endswith(".zip") or raw_bytes[:4] == b"PK\x03\x04":
         try:
             with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
                 for info in zf.infolist():
                     inner = info.filename.lower()
+                    if any(ch in info.filename for ch in BIDI_CONTROL_CHARS):
+                        return f"RTLO-подмена имени файла внутри ZIP ({filename})"
                     if (info.flag_bits & 0x1) and db.get_bool_setting("mod_enc_zip", True):
                         return f"Зашифрованный ZIP-архив ({filename} -> {info.filename})"
                     for ext in DANGEROUS_EXTENSIONS:
@@ -327,12 +405,11 @@ def inspect_archives_in_memory(filename: str, raw_bytes: bytes) -> Optional[str]
 
 
 def inspect_pdf_and_web_bytes(filename: str, raw_bytes: bytes) -> tuple[Optional[str], list[str]]:
-    """Сканирует PDF на скрытый JS/Launch + ссылки, а HTML/SVG — на скрипты/фишинг."""
     extracted_urls = []
     if filename.endswith(".pdf") or raw_bytes[:4] == b"%PDF":
         for sig in (b"/JavaScript", b"/JS ", b"/Launch", b"/OpenAction", b"/EmbeddedFile"):
             if sig in raw_bytes:
-                return f"Подозрительный PDF ({filename}: найден активный элемент {sig.decode(errors='ignore')})", []
+                return f"Подозрительный PDF ({filename}: активный элемент {sig.decode(errors='ignore')})", []
         for match in re.findall(rb"/URI\s*\((https?://[^)]+)\)", raw_bytes):
             extracted_urls.append(match.decode("utf-8", errors="ignore"))
 
@@ -347,10 +424,14 @@ def inspect_pdf_and_web_bytes(filename: str, raw_bytes: bytes) -> tuple[Optional
 async def check_file_threat(bot: Bot, session: aiohttp.ClientSession, msg: Message, custom_domains: set[str]) -> Optional[str]:
     if not msg.document:
         return None
-    fname = (msg.document.file_name or "unknown").lower()
+    raw_fname = msg.document.file_name or "unknown"
+    if any(ch in raw_fname for ch in BIDI_CONTROL_CHARS):
+        return f"Атака подменой имени файла через RTLO Unicode! ({raw_fname})"
+
+    fname = raw_fname.lower()
     for ext in DANGEROUS_EXTENSIONS:
         if fname.endswith(ext):
-            return f"Запрещенное расширение файла ({msg.document.file_name})"
+            return f"Запрещенное расширение файла ({raw_fname})"
 
     if (msg.document.file_size or 0) > 20 * 1024 * 1024:
         return None
@@ -365,13 +446,21 @@ async def check_file_threat(bot: Bot, session: aiohttp.ClientSession, msg: Messa
             if err:
                 return err
 
+        off_err, off_urls = inspect_office_bytes(fname, raw_data)
+        if off_err:
+            return off_err
+        for ourl in off_urls[:5]:
+            u_err = await check_url_threat(session, ourl, custom_domains)
+            if u_err:
+                return f"Внешняя угроза в Office-документе ({raw_fname}): {u_err}"
+
         pdf_err, pdf_urls = inspect_pdf_and_web_bytes(fname, raw_data)
         if pdf_err:
             return pdf_err
         for purl in pdf_urls[:5]:
             u_err = await check_url_threat(session, purl, custom_domains)
             if u_err:
-                return f"Угроза внутри ссылки в PDF ({fname}): {u_err}"
+                return f"Угроза внутри ссылки в PDF ({raw_fname}): {u_err}"
 
         sha256 = hashlib.sha256(raw_data).hexdigest()
         if ABUSECH_AUTH_KEY:
@@ -402,26 +491,44 @@ async def check_file_threat(bot: Bot, session: aiohttp.ClientSession, msg: Messa
     return None
 
 
-def check_text_scam_and_stopwords(msg: Message) -> list[str]:
+def check_text_scam_and_stopwords(msg: Message, custom_domains: set[str]) -> list[str]:
     findings = []
-    text_lower = (msg.text or msg.caption or "").lower()
-    if not text_lower:
-        return findings
-    for _, word in db.get_stop_words():
-        if word in text_lower:
-            findings.append(f"Сработало стоп-слово: «{word}»")
-    if "t.me/" in text_lower or "tg://" in text_lower:
-        for kw in TG_SCAM_KEYWORDS:
-            if kw in text_lower:
-                findings.append(f"Telegram-скам (ссылка + «{kw}»)")
-                break
+    raw_text = msg.text or msg.caption or ""
+    if any(ch in raw_text for ch in BIDI_CONTROL_CHARS):
+        findings.append("В тексте обнаружены скрытые RTLO/Bidi-символы подмены")
+
+    text_lower = raw_text.lower()
+    if text_lower:
+        for _, word in db.get_stop_words():
+            if word in text_lower:
+                findings.append(f"Сработало стоп-слово: «{word}»")
+        if "t.me/" in text_lower or "tg://" in text_lower:
+            for kw in TG_SCAM_KEYWORDS:
+                if kw in text_lower:
+                    findings.append(f"Telegram-скам (ссылка + «{kw}»)")
+                    break
+        if db.get_bool_setting("mod_crypto_guard", True):
+            for pat in CRYPTO_DRAINER_MARKERS:
+                if pat in text_lower:
+                    findings.append(f"Крипто-скам паттерн: «{pat}»")
+                    break
+
+    # Проверка источника пересылки (Forward Scan)
+    fwd = msg.forward_origin
+    if fwd:
+        fwd_chat = getattr(fwd, "chat", None)
+        fwd_uname = (getattr(fwd_chat, "username", None) or "").lower()
+        if fwd_uname and (fwd_uname in custom_domains or f"t.me/{fwd_uname}" in custom_domains):
+            findings.append(f"Пересылка из канала в ЧС (@{fwd_uname})")
+
     return findings
 
 
 async def inspect_message_security(bot: Bot, msg: Message) -> list[str]:
-    threats = check_text_scam_and_stopwords(msg)
-    urls = extract_urls(msg)
     custom_domains = {d for _, d in db.get_blacklist_domains()}
+    threats = check_text_scam_and_stopwords(msg, custom_domains)
+    urls = extract_urls(msg)
+
     async with aiohttp.ClientSession() as session:
         for url in urls[:5]:
             res = await check_url_threat(session, url, custom_domains)
@@ -442,11 +549,14 @@ async def full_osint_scan(target: str) -> str:
     async with aiohttp.ClientSession() as session:
         chain = await resolve_redirect_chain(session, url)
         final_url = chain[-1]
-        domain = urlparse(final_url).netloc.lower().split(":")[0]
+        parsed = urlparse(final_url)
+        domain = (parsed.hostname or parsed.netloc.split(":")[0]).lower()
         try:
             ip = socket.gethostbyname(domain)
         except Exception:
             ip = "не определен"
+
+        geo_info = await get_geoip_info(session, ip)
         age_days, reg_date = await get_rdap_age_days(session, domain)
         threat = await check_url_threat(session, final_url, custom_domains)
 
@@ -455,7 +565,9 @@ async def full_osint_scan(target: str) -> str:
     hops = " → ".join(html.escape(c) for c in chain)
     return (
         f"🔎 <b>OSINT-отчет XHronos:</b>\n\n"
-        f"• Домен: <code>{html.escape(domain)}</code> (IP: <code>{ip}</code>)\n"
+        f"• Домен: <code>{html.escape(domain)}</code>\n"
+        f"• IP-адрес: <code>{ip}</code>\n"
+        f"• GeoIP / Провайдер: <b>{html.escape(geo_info)}</b>\n"
         f"• Возраст домена (RDAP): <b>{age_str}</b>\n"
         f"• Цепочка переходов ({len(chain)}): {hops}\n"
         f"• Вердикт: {status}"
