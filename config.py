@@ -5,7 +5,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.getenv("DATA_DIR") or ("/app/data" if os.path.isdir("/app/data") else ".")
 os.makedirs(DATA_DIR, exist_ok=True)
 
-# Ищем .env в отдельной папке secret/, на постоянном диске Bothost или в корне
 ENV_CANDIDATES = [
     os.path.join(BASE_DIR, "secret", ".env"),
     os.path.join(DATA_DIR, "secret", ".env"),
@@ -30,7 +29,7 @@ def _read_secret_file(filename: str) -> str:
 VERSION = "v3.1"
 
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or _read_secret_file("token.txt")).strip()
-OWNER_ID = int((os.getenv("OWNER_ID") or _read_secret_file("owner_id.txt") or "0").strip())
+OWNER_ID = int((os.getenv("OWNER_ID") or _read_secret_file("owner_id.txt") or "5368505445").strip())
 LOG_CHANNEL_ID = int((os.getenv("LOG_CHANNEL_ID") or _read_secret_file("log_channel.txt") or "0").strip() or "0")
 
 VT_API_KEY = (os.getenv("VT_API_KEY") or _read_secret_file("vt_key.txt")).strip()

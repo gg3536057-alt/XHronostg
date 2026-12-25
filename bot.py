@@ -6,7 +6,7 @@ import time
 from collections import defaultdict
 from datetime import datetime
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
@@ -27,7 +27,21 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 bot = Bot(token=config.BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
+
+debug_router = Router()
+
+
+@debug_router.message(F.chat.type == "private")
+async def debug_rejected_dm(msg: Message):
+    uid = msg.from_user.id if msg.from_user else 0
+    logging.warning(
+        f"[DEBUG] Сообщение в ЛС от ID={uid} проигнорировано фильтром! "
+        f"Сейчас в конфиге OWNER_ID={config.OWNER_ID}. Текст: {msg.text}"
+    )
+
+
 dp.include_router(panel_router)
+dp.include_router(debug_router)
 
 user_cooldowns: dict[int, float] = {}
 trigger_cooldowns: dict[int, float] = {}
@@ -606,12 +620,13 @@ async def on_deleted_business_messages(event: BusinessMessagesDeleted):
 
 async def main():
     db.init_db()
+    await bot.delete_webhook(drop_pending_updates=True)
+    logging.info(f"XHronos {config.VERSION} запущен | OWNER_ID={config.OWNER_ID} | DB={config.DB_PATH}")
     asyncio.create_task(security.feed_updater_loop())
     asyncio.create_task(reminder_worker())
     asyncio.create_task(scheduled_worker())
     asyncio.create_task(schedule_worker())
     asyncio.create_task(auto_backup_worker())
-    logging.info(f"XHronos {config.VERSION} запущен...")
     await dp.start_polling(bot)
 
 
