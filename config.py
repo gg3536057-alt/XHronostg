@@ -27,7 +27,7 @@ def _read_secret_file(filename: str) -> str:
     return ""
 
 
-VERSION = "v3.3"
+VERSION = "v4.2"
 START_TIME = time.time()
 
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or _read_secret_file("token.txt")).strip()
@@ -42,5 +42,11 @@ DEFAULT_MIN_MSG1_TIME = float(os.getenv("MIN_MSG1_TIME", "2.5"))
 DEFAULT_MSG2_DISPLAY_TIME = float(os.getenv("MSG2_DISPLAY_TIME", "4.0"))
 DEFAULT_COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "90"))
 FLOOD_LIMIT = int(os.getenv("FLOOD_LIMIT", "6"))
+
+# Лимиты для базового тарифа Bothost (256 MB RAM / 0.5 GB SSD)
+MAX_FILE_SCAN_BYTES = int(os.getenv("MAX_FILE_SCAN_BYTES", str(8 * 1024 * 1024)))
+MAX_ZIP_UNCOMPRESSED = int(os.getenv("MAX_ZIP_UNCOMPRESSED", str(20 * 1024 * 1024)))
+RAM_WARN_MB = int(os.getenv("RAM_WARN_MB", "185"))
+DB_WARN_MB = float(os.getenv("DB_WARN_MB", "80.0"))
 
 DB_PATH = os.path.join(DATA_DIR, "xhronos_v24.db")
